@@ -224,6 +224,7 @@ def cmd_run(q, args):
     q.db.execute("UPDATE downloads SET state = 'queued' WHERE state = 'active'")
     running = {}  # id -> (row, process)
     failed = 0
+    idle = False
     try:
         while True:
             for id_, (row, proc) in list(running.items()):
@@ -247,8 +248,15 @@ def cmd_run(q, args):
                     fail(q, row, str(e))
                     failed += 1
 
-            if not running and not args.follow and not q.rows("state = 'queued'"):
-                return 1 if failed else 0
+            if running:
+                idle = False
+            elif not q.rows("state = 'queued'"):
+                if args.once:
+                    return 1 if failed else 0
+                if not idle:
+                    print("queue empty, waiting for new downloads (Ctrl-C to stop)",
+                          flush=True)
+                idle = True
             time.sleep(POLL_INTERVAL)
     except KeyboardInterrupt:
         print("\nstopping; unfinished downloads stay queued", file=sys.stderr)
@@ -376,11 +384,11 @@ def main():
     c.add_argument("-d", "--dir", default=".", help="download directory (default: current)")
     c.set_defaults(func=cmd_add)
 
-    c = sub.add_parser("run", help="process the queue")
+    c = sub.add_parser("run", help="process the queue and wait for new downloads")
     c.add_argument("-n", "--jobs", type=positive_int, default=10,
                    help="parallel downloads (default: %(default)s)")
-    c.add_argument("--follow", action="store_true",
-                   help="keep waiting for new downloads when the queue is empty")
+    c.add_argument("--once", action="store_true",
+                   help="exit when the queue is empty instead of waiting for new downloads")
     c.set_defaults(func=cmd_run)
 
     c = sub.add_parser("status", help="show download status")
