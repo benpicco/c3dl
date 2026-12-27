@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+"""c3dl - download files from a queue, several at a time, using wget."""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+POLL_INTERVAL = 0.3
+
+WGET_ERRORS = {
+    1: "generic error", 2: "bad wget option or wgetrc", 3: "file I/O error",
+    4: "network failure", 5: "SSL verification failure",
+    6: "authentication failure", 7: "protocol error",
+    8: "server returned an error",
+}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS downloads (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    url        TEXT NOT NULL,
+    dest       TEXT NOT NULL,                  -- absolute path of final file
+    state      TEXT NOT NULL DEFAULT 'queued', -- queued, active, done, failed
+    size       INTEGER,                        -- final size, once done
+    start_size INTEGER NOT NULL DEFAULT 0,     -- bytes on disk when (re)started
+    started    REAL,
+    finished   REAL,
+    error      TEXT
+)
+"""
+
+
+def default_state_dir():
+    base = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
+    return Path(base) / "c3dl"
+
+
+class Queue:
+    def __init__(self, state_dir):
+        self.dir = Path(state_dir).expanduser().absolute()
+        self.logs = self.dir / "logs"
+        self.logs.mkdir(parents=True, exist_ok=True)
+        # autocommit; multi-statement updates use explicit transactions
+        self.db = sqlite3.connect(self.dir / "queue.db", timeout=30,
+                                  isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute(SCHEMA)
+
+    def rows(self, where="1", args=()):
+        return self.db.execute(
+            f"SELECT * FROM downloads WHERE {where} ORDER BY id", args).fetchall()
+
+    def update(self, id_, **fields):
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        self.db.execute(f"UPDATE downloads SET {cols} WHERE id = ?",
+                        (*fields.values(), id_))
+
+    def log_path(self, row):
+        return self.logs / f"{row['id']}.log"
+
+    def lock(self, mode=fcntl.LOCK_EX):
+        """Take the runner lock. Returns the open file, or None if it is held."""
+        f = open(self.dir / "lock", "a")
+        try:
+            fcntl.flock(f, mode | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            f.close()
+            return None
+
+    def free_dest(self, path, ignore_id=None):
+        """Return path, numbered if needed to avoid files and pending downloads."""
+        candidate, n = path, 0
+        while os.path.lexists(candidate) or self.rows(
+                "dest = ? AND state != 'done' AND id IS NOT ?",
+                (str(candidate), ignore_id)):
+            n += 1
+            candidate = path.with_name(f"{path.stem}.{n}{path.suffix}")
+        return candidate
+
+
+def part_path(row):
+    return Path(f"{row['dest']}.c3dl-{row['id']}.part")
+
+
+def file_size(path):
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def read_log(path):
+    try:
+        return path.read_text(errors="replace")
+    except OSError:
+        return ""
+
+
+def url_filename(url):
+    name = unquote(urlsplit(url).path.rsplit("/", 1)[-1])
+    name = re.sub(r"[/\x00-\x1f\x7f]", "_", name)
+    name = name.encode(errors="replace")[:200].decode(errors="ignore")
+    return "index.html" if name in ("", ".", "..") else name
+
+
+def valid_url(url):
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in ("http", "https", "ftp", "ftps") and bool(parts.hostname)
+    except ValueError:
+        return False
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_add(q, args):
+    urls = list(args.urls)
+    if args.file:
+        try:
+            with (sys.stdin if args.file == "-" else open(args.file)) as f:
+                lines = [line.strip() for line in f]
+        except OSError as e:
+            sys.exit(f"c3dl: {e}")
+        urls += [line for line in lines if line and not line.startswith("#")]
+    if not urls:
+        sys.exit("c3dl: no URLs given")
+
+    directory = Path(args.dir).expanduser().absolute()
+    added, bad = 0, 0
+    q.db.execute("BEGIN IMMEDIATE")
+    for url in urls:
+        if not valid_url(url):
+            print(f"invalid URL, skipped: {url}", file=sys.stderr)
+            bad += 1
+            continue
+        pending = q.rows("url = ? AND state IN ('queued', 'active')", (url,))
+        if any(Path(r["dest"]).parent == directory for r in pending):
+            print(f"already queued, skipped: {url}", file=sys.stderr)
+            continue
+        dest = q.free_dest(directory / url_filename(url))
+        q.db.execute("INSERT INTO downloads (url, dest) VALUES (?, ?)",
+                     (url, str(dest)))
+        added += 1
+    q.db.execute("COMMIT")
+    print(f"added {added} download(s)")
+    return 1 if bad else 0
+
+
+def start(q, row, lock):
+    part = part_path(row)
+    log = q.log_path(row)
+    log.unlink(missing_ok=True)
+    part.parent.mkdir(parents=True, exist_ok=True)
+    env = {k: v for k, v in os.environ.items() if k != "LANGUAGE"}
+    env["LC_ALL"] = "C.UTF-8"  # we parse wget's log
+    proc = subprocess.Popen(
+        ["wget", "--continue", "--tries=3", "--timeout=60",
+         "--progress=dot:giga", f"--output-file={log}",
+         f"--output-document={part}", "--", row["url"]],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=env,
+        # Keep Ctrl-C away from wget; the runner shuts it down itself.
+        start_new_session=True,
+        # wget inherits the lock: should the runner be killed, no new runner
+        # can start and write to the same files until its wgets are gone.
+        pass_fds=[lock.fileno()])
+    q.update(row["id"], state="active", started=time.time(), finished=None,
+             start_size=file_size(part), error=None)
+    return proc
+
+
+def finish(q, row, code):
+    """Record the result of a finished wget."""
+    part = part_path(row)
+    log = read_log(q.log_path(row))
+    if code == 0:
+        dest = q.free_dest(Path(row["dest"]), row["id"])
+        part.rename(dest)
+        q.update(row["id"], state="done", dest=str(dest), size=file_size(dest),
+                 finished=time.time())
+        print(f"done    {dest}", flush=True)
+    else:
+        if part.exists() and file_size(part) == 0:
+            part.unlink()
+        errors = re.findall(r"ERROR.*|.*(?:failed: |unable to ).*", log)
+        error = errors[-1].strip() if errors else WGET_ERRORS.get(code, f"exit code {code}")
+        fail(q, row, error)
+
+
+def fail(q, row, error):
+    q.update(row["id"], state="failed", error=error, finished=time.time())
+    print(f"failed  {row['url']}: {error}", flush=True)
+
+
+def cmd_run(q, args):
+    if not shutil.which("wget"):
+        sys.exit("c3dl: wget not found")
+    # 'status' holds the lock for an instant while probing it, so try repeatedly.
+    for _ in range(20):
+        lock = q.lock()
+        if lock:
+            break
+        time.sleep(0.05)
+    else:
+        sys.exit("c3dl: already running (it will pick up newly added downloads)")
+
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+
+    # We hold the lock, so anything still 'active' is left over from a crash.
+    q.db.execute("UPDATE downloads SET state = 'queued' WHERE state = 'active'")
+    running = {}  # id -> (row, process)
+    failed = 0
+    try:
+        while True:
+            for id_, (row, proc) in list(running.items()):
+                code = proc.poll()
+                if code is None:
+                    continue
+                del running[id_]
+                try:
+                    finish(q, row, code)
+                except OSError as e:
+                    fail(q, row, str(e))
+                failed += q.rows("id = ?", (id_,))[0]["state"] == "failed"
+
+            free = args.jobs - len(running)
+            queued = q.rows("state = 'queued'")[:free] if free else []
+            for row in queued:
+                try:
+                    running[row["id"]] = (row, start(q, row, lock))
+                    print(f"start   {row['url']}", flush=True)
+                except OSError as e:
+                    fail(q, row, str(e))
+                    failed += 1
+
+            if not running and not args.follow and not q.rows("state = 'queued'"):
+                return 1 if failed else 0
+            time.sleep(POLL_INTERVAL)
+    except KeyboardInterrupt:
+        print("\nstopping; unfinished downloads stay queued", file=sys.stderr)
+        return 130
+    finally:
+        for _, proc in running.values():
+            proc.terminate()
+        for id_, (_, proc) in running.items():
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            q.update(id_, state="queued")
+
+
+def describe(q, row):
+    """Turn a database row into a status dict with live progress."""
+    d = {k: row[k] for k in ("id", "state", "url", "dest", "error")}
+    d.update(bytes=row["size"], total=row["size"], speed=None, eta=None)
+    if row["state"] != "done":
+        d["bytes"], d["total"] = file_size(part_path(row)), None
+    if row["state"] == "active":
+        lengths = re.findall(r"^Length: (\d+)", read_log(q.log_path(row)), re.M)
+        if lengths:
+            d["total"] = int(lengths[-1])
+        elapsed = time.time() - row["started"]
+        # average since this download was (re)started
+        d["speed"] = max(0, d["bytes"] - row["start_size"]) / max(elapsed, 0.1)
+        if d["total"] and d["speed"]:
+            d["eta"] = max(0, d["total"] - d["bytes"]) / d["speed"]
+    return d
+
+
+def human(n):
+    for unit in ("B", "K", "M", "G"):
+        if n < 1024:
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024
+    return f"{n:.1f}T"
+
+
+def duration(s):
+    s = int(s)
+    if s >= 3600:
+        return f"{s // 3600}h{s % 3600 // 60:02}m"
+    return f"{s // 60}m{s % 60:02}s"
+
+
+def cmd_status(q, args):
+    lock = q.lock(fcntl.LOCK_SH)
+    is_running = lock is None
+    if lock:
+        lock.close()
+    items = [describe(q, r) for r in q.rows()]
+    if not is_running:
+        # Left over from a killed runner; the next run picks these up again.
+        for d in items:
+            if d["state"] == "active":
+                d.update(state="queued", speed=None, eta=None)
+    counts = {s: sum(d["state"] == s for d in items)
+              for s in ("active", "queued", "done", "failed")}
+    if args.json:
+        print(json.dumps({"running": is_running, "counts": counts,
+                          "downloads": items}, indent=2))
+        return 0
+
+    print(f"runner: {'running' if is_running else 'not running'} | "
+          + ", ".join(f"{n} {s}" for s, n in counts.items()))
+    for d in items:
+        if not args.all and d["state"] not in ("active", "failed"):
+            continue
+        info = ""
+        if d["state"] == "active":
+            info = human(d["bytes"])
+            if d["total"]:
+                info = f"{100 * d['bytes'] / d['total']:3.0f}% {info}/{human(d['total'])}"
+            info += f" {human(d['speed'])}/s"
+            if d["eta"] is not None:
+                info += f" ETA {duration(d['eta'])}"
+        elif d["state"] == "done":
+            info = human(d["bytes"])
+        elif d["state"] == "failed":
+            info = d["error"]
+        name = d["dest"] if d["state"] == "done" else d["url"]
+        print(f"{d['id']:>4} {d['state']:<6} {name}" + (f"  [{info}]" if info else ""))
+    return 0
+
+
+def cmd_retry(q, args):
+    n = q.db.execute("UPDATE downloads SET state = 'queued', error = NULL "
+                     "WHERE state = 'failed'").rowcount
+    print(f"requeued {n} download(s)")
+    return 0
+
+
+def cmd_clear(q, args):
+    """Forget finished downloads. Downloaded files are kept."""
+    rows = q.rows("state IN ('done', 'failed')" if args.failed else "state = 'done'")
+    for row in rows:
+        q.db.execute("DELETE FROM downloads WHERE id = ?", (row["id"],))
+        q.log_path(row).unlink(missing_ok=True)
+        if row["state"] == "failed":
+            part_path(row).unlink(missing_ok=True)
+    print(f"cleared {len(rows)} entries")
+    return 0
+
+
+def positive_int(s):
+    n = int(s)
+    if n < 1:
+        raise argparse.ArgumentTypeError("must be at least 1")
+    return n
+
+
+def main():
+    p = argparse.ArgumentParser(prog="c3dl", description=__doc__)
+    p.add_argument("--state-dir", default=os.environ.get("C3DL_STATE_DIR") or default_state_dir(),
+                   help="where queue and logs are kept (env: C3DL_STATE_DIR; default: %(default)s)")
+    sub = p.add_subparsers(required=True, metavar="command")
+
+    c = sub.add_parser("add", help="add URLs to the queue")
+    c.add_argument("urls", nargs="*", metavar="URL")
+    c.add_argument("-f", "--file", help="read URLs from FILE, one per line ('-' for stdin)")
+    c.add_argument("-d", "--dir", default=".", help="download directory (default: current)")
+    c.set_defaults(func=cmd_add)
+
+    c = sub.add_parser("run", help="process the queue")
+    c.add_argument("-n", "--jobs", type=positive_int, default=10,
+                   help="parallel downloads (default: %(default)s)")
+    c.add_argument("--follow", action="store_true",
+                   help="keep waiting for new downloads when the queue is empty")
+    c.set_defaults(func=cmd_run)
+
+    c = sub.add_parser("status", help="show download status")
+    c.add_argument("-a", "--all", action="store_true",
+                   help="also list queued and finished downloads")
+    c.add_argument("--json", action="store_true", help="machine-readable output")
+    c.set_defaults(func=cmd_status)
+
+    c = sub.add_parser("retry", help="requeue failed downloads")
+    c.set_defaults(func=cmd_retry)
+
+    c = sub.add_parser("clear", help="forget finished downloads (keeps the files)")
+    c.add_argument("--failed", action="store_true",
+                   help="also forget failed ones and delete their partial files")
+    c.set_defaults(func=cmd_clear)
+
+    args = p.parse_args()
+    return args.func(Queue(args.state_dir), args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)
