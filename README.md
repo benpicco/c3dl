@@ -6,6 +6,7 @@ Needs Python 3 and `wget`; Linux/Unix only.
 ```sh
 ./c3dl add https://example.com/a.iso https://example.com/b.iso
 ./c3dl add -d ~/Downloads -f urls.txt   # one URL per line, '-' for stdin
+./c3dl add ftp://example.com/pub/music/  # everything in that folder
 ./c3dl run                              # 10 parallel downloads, waits for new URLs
 ./c3dl run -n 4 --once                  # 4 parallel, exit when the queue is empty
 ./c3dl status                           # from any other terminal
@@ -18,6 +19,12 @@ Needs Python 3 and `wget`; Linux/Unix only.
 `run` keeps going until stopped with Ctrl-C; URLs can be added at any time. Interrupted downloads stay queued and
 resume on the next `run`. Existing files are never overwritten; a number is
 added to the name instead.
+
+Adding a folder downloads its files and subfolders into a folder of the same
+name (`music/` above), without any parent folders. Files that already exist
+there are skipped. This works for FTP and for HTTP servers that show a directory
+listing. An ordinary web page is saved as `index.html` in that folder instead.
+Links to other folders on an FTP server are not followed; they show up as failed.
 
 The queue and wget logs live in `~/.local/state/c3dl` (change with
 `--state-dir` or `C3DL_STATE_DIR`).

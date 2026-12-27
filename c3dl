@@ -12,10 +12,13 @@ import sqlite3
 import subprocess
 import sys
 import time
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 POLL_INTERVAL = 0.3
+MAX_DEPTH = 32                 # nested folders; guards against symlink loops
+MAX_LISTING = 64 * 1024 ** 2   # bytes
 
 WGET_ERRORS = {
     1: "generic error", 2: "bad wget option or wgetrc", 3: "file I/O error",
@@ -34,7 +37,9 @@ CREATE TABLE IF NOT EXISTS downloads (
     start_size INTEGER NOT NULL DEFAULT 0,     -- bytes on disk when (re)started
     started    REAL,
     finished   REAL,
-    error      TEXT
+    error      TEXT,
+    folder     INTEGER NOT NULL DEFAULT 0,     -- 1: url is a folder, dest a directory
+    depth      INTEGER NOT NULL DEFAULT 0      -- 0: added by the user, else found in a folder
 )
 """
 
@@ -54,6 +59,11 @@ class Queue:
                                   isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute(SCHEMA)
+        columns = {r["name"] for r in self.db.execute("PRAGMA table_info(downloads)")}
+        for col in ("folder", "depth"):  # queues made by older versions
+            if col not in columns:
+                self.db.execute(f"ALTER TABLE downloads ADD COLUMN {col} "
+                                "INTEGER NOT NULL DEFAULT 0")
 
     def rows(self, where="1", args=()):
         return self.db.execute(
@@ -66,6 +76,9 @@ class Queue:
 
     def log_path(self, row):
         return self.logs / f"{row['id']}.log"
+
+    def work_dir(self, row):
+        return self.logs / f"{row['id']}.tmp"
 
     def lock(self, mode=fcntl.LOCK_EX):
         """Take the runner lock. Returns the open file, or None if it is held."""
@@ -106,8 +119,17 @@ def read_log(path):
         return ""
 
 
+def is_folder_url(url):
+    return urlsplit(url).path.endswith("/")
+
+
 def url_filename(url):
-    name = unquote(urlsplit(url).path.rsplit("/", 1)[-1])
+    """Local name for a file or folder URL."""
+    parts = urlsplit(url)
+    path = parts.path.rstrip("/") if is_folder_url(url) else parts.path
+    name = unquote(path.rsplit("/", 1)[-1])
+    if not name and is_folder_url(url):
+        name = parts.hostname
     name = re.sub(r"[/\x00-\x1f\x7f]", "_", name)
     name = name.encode(errors="replace")[:200].decode(errors="ignore")
     return "index.html" if name in ("", ".", "..") else name
@@ -119,6 +141,141 @@ def valid_url(url):
         return parts.scheme in ("http", "https", "ftp", "ftps") and bool(parts.hostname)
     except ValueError:
         return False
+
+
+# ----------------------------------------------------------------- folders
+
+class LinkParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.links, self.title, self.in_title = [], "", False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.links.append(dict(attrs).get("href") or "")
+        self.in_title = tag in ("title", "h1")
+
+    def handle_endtag(self, tag):
+        self.in_title = False
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+
+
+def ftp_links(work_dir):
+    """Names of symlinks in wget's raw FTP listing.
+
+    wget leaves links with ".." in their target out of its HTML listing.
+    """
+    try:
+        text = (work_dir / ".listing").read_text("utf-8", "surrogateescape")
+    except OSError:
+        return []
+    # lrwxrwxrwx 1 user group 9 Jan 01 2025 name -> target
+    return re.findall(r"^l\S+\s+\d+\s+\S+\s+\S+\s+\d+\s+\S+\s+\d+\s+[\d:]+ (.+?) -> ",
+                      text, re.M)
+
+
+def parse_listing(html, base, links=()):
+    """Return the URLs directly inside folder `base`; subfolders end in '/'.
+
+    `html` is the web server's listing or, for FTP, the one wget generates;
+    `links` are names of additional files on the FTP server.
+    Returns None if it is an ordinary web page.
+    """
+    parser = LinkParser()
+    parser.feed(html)
+    urls = {}  # used as an ordered set
+
+    if urlsplit(base).scheme in ("ftp", "ftps"):
+        for href in parser.links + [quote(n, errors="surrogateescape") for n in links]:
+            slash = "/" if href.endswith("/") else ""
+            name = unquote(href.rstrip("/").rsplit("/", 1)[-1], errors="surrogateescape")
+            # Encode only what is special, so that 'status' stays readable.
+            if name in ("", ".", ".."):
+                continue
+            try:
+                name.encode()
+                name = re.sub(r"[%#?;\x00-\x1f\x7f]", lambda m: f"%{ord(m[0]):02X}", name)
+            except UnicodeEncodeError:  # not UTF-8
+                name = quote(name, errors="surrogateescape")
+            urls[base + name + slash] = None
+        return list(urls)
+
+    if not (re.search(r"index of|directory listing", parser.title, re.I)
+            or {"..", "../", "./..", "./../"} & set(parser.links)):
+        return None
+    folder = urlsplit(base)
+    for href in parser.links:
+        try:
+            url = urljoin(base, href)
+            parts = urlsplit(url)
+        except ValueError:
+            continue
+        parent, _, name = parts.path.rstrip("/").rpartition("/")
+        # Skips parent folders, other sites and the "sort by" links.
+        if (parts.query or parts.netloc != folder.netloc
+                or unquote(parent + "/") != unquote(folder.path)
+                or unquote(name) in ("", ".", "..")):
+            continue
+        urls[url.partition("#")[0]] = None
+    return list(urls)
+
+
+def read_folder(row, log, work_dir):
+    """If wget fetched a folder listing, return the URLs in it, else None."""
+    url = row["url"]
+    if urlsplit(url).scheme in ("http", "https"):
+        # ".../dir" is a folder if the server redirects to ".../dir/"
+        for location in re.findall(r"^Location: (\S+)", log, re.M):
+            url = urljoin(url, location)
+        if not row["folder"] and (unquote(urlsplit(url).path)
+                                  != unquote(urlsplit(row["url"]).path) + "/"):
+            return None
+    part = part_path(row)
+    if not is_folder_url(url) or file_size(part) > MAX_LISTING:
+        return None
+    return parse_listing(part.read_text("utf-8", "surrogateescape"), url,
+                         ftp_links(work_dir))
+
+
+def folder_dest(row):
+    # A file's dest may have been numbered; folders are merged instead.
+    dest = Path(row["dest"])
+    return dest if row["folder"] else dest.with_name(url_filename(row["url"]))
+
+
+def expand_folder(q, row, urls):
+    """Replace a folder in the queue by the files and folders inside it."""
+    directory = folder_dest(row)
+    directory.mkdir(parents=True, exist_ok=True)
+    pending = {r["dest"]: r for r in q.rows("state != 'done' AND id != ?", (row["id"],))}
+    files = folders = skipped = 0
+    q.db.execute("BEGIN IMMEDIATE")
+    for url in urls:
+        is_folder = is_folder_url(url)
+        dest = directory / url_filename(url)
+        old = pending.get(str(dest))
+        if old:
+            if old["state"] == "failed":
+                q.update(old["id"], state="queued", error=None)
+            skipped += 1
+        elif not is_folder and os.path.lexists(dest):
+            skipped += 1
+        else:
+            q.db.execute("INSERT INTO downloads (url, dest, folder, depth) "
+                         "VALUES (?, ?, ?, ?)",
+                         (url, str(dest), is_folder, row["depth"] + 1))
+            folders += is_folder
+            files += not is_folder
+    q.db.execute("DELETE FROM downloads WHERE id = ?", (row["id"],))
+    q.db.execute("COMMIT")
+    part_path(row).unlink(missing_ok=True)
+    q.log_path(row).unlink(missing_ok=True)
+    print(f"folder  {row['url']}: queued {files} file(s), {folders} subfolder(s)"
+          + (f", skipped {skipped} already present or queued" if skipped else ""),
+          flush=True)
 
 
 # ---------------------------------------------------------------- commands
@@ -147,9 +304,12 @@ def cmd_add(q, args):
         if any(Path(r["dest"]).parent == directory for r in pending):
             print(f"already queued, skipped: {url}", file=sys.stderr)
             continue
-        dest = q.free_dest(directory / url_filename(url))
-        q.db.execute("INSERT INTO downloads (url, dest) VALUES (?, ?)",
-                     (url, str(dest)))
+        dest = directory / url_filename(url)
+        folder = is_folder_url(url)
+        if not folder:
+            dest = q.free_dest(dest)
+        q.db.execute("INSERT INTO downloads (url, dest, folder) VALUES (?, ?, ?)",
+                     (url, str(dest), folder))
         added += 1
     q.db.execute("COMMIT")
     print(f"added {added} download(s)")
@@ -161,17 +321,25 @@ def start(q, row, lock):
     log = q.log_path(row)
     log.unlink(missing_ok=True)
     part.parent.mkdir(parents=True, exist_ok=True)
+    cwd = None
+    if row["folder"]:
+        part.unlink(missing_ok=True)  # never resume a listing
+        # For FTP folders wget writes a ".listing" file to the working
+        # directory, so parallel ones must not share it.
+        cwd = q.work_dir(row)
+        cwd.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k != "LANGUAGE"}
     env["LC_ALL"] = "C.UTF-8"  # we parse wget's log
     proc = subprocess.Popen(
         ["wget", "--continue", "--tries=3", "--timeout=60",
          # FTP URLs are literal names: "[deu]" must not act as a wildcard.
          "--no-glob",
+         "--no-remove-listing",  # read by ftp_links()
          "--progress=dot:giga", f"--output-file={log}",
          f"--output-document={part}", "--", row["url"]],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=env,
         # Keep Ctrl-C away from wget; the runner shuts it down itself.
-        start_new_session=True,
+        start_new_session=True, cwd=cwd,
         # wget inherits the lock: should the runner be killed, no new runner
         # can start and write to the same files until its wgets are gone.
         pass_fds=[lock.fileno()])
@@ -181,26 +349,47 @@ def start(q, row, lock):
 
 
 def finish(q, row, code):
-    """Record the result of a finished wget."""
+    """Record the result of a finished wget. Returns True if it failed."""
     part = part_path(row)
     log = read_log(q.log_path(row))
+    urls = read_folder(row, log, q.work_dir(row)) if code == 0 else None
+    shutil.rmtree(q.work_dir(row), ignore_errors=True)
     if code == 0:
-        dest = q.free_dest(Path(row["dest"]), row["id"])
+        if urls is not None:
+            if row["depth"] >= MAX_DEPTH:
+                part.unlink()
+                return fail(q, row, "folders nested too deeply")
+            expand_folder(q, row, urls)
+            return False
+        dest = Path(row["dest"])
+        if row["folder"]:  # an ordinary web page
+            dest.mkdir(parents=True, exist_ok=True)
+            dest /= "index.html"
+        dest = q.free_dest(dest, row["id"])
         part.rename(dest)
         q.update(row["id"], state="done", dest=str(dest), size=file_size(dest),
                  finished=time.time())
         print(f"done    {dest}", flush=True)
+        return False
+    elif (not row["folder"] and row["depth"] == 0 and "No such file" in log
+          and urlsplit(row["url"]).scheme in ("ftp", "ftps")):
+        # Perhaps a folder given without the trailing slash.
+        part.unlink(missing_ok=True)
+        q.update(row["id"], state="queued", url=row["url"] + "/", folder=1,
+                 dest=str(folder_dest(row)))
+        return False
     else:
         if part.exists() and file_size(part) == 0:
             part.unlink()
-        errors = re.findall(r"ERROR.*|.*(?:failed: |unable to ).*", log)
+        errors = re.findall(r"ERROR.*|No such .*|.*(?:failed: |unable to ).*", log)
         error = errors[-1].strip() if errors else WGET_ERRORS.get(code, f"exit code {code}")
-        fail(q, row, error)
+        return fail(q, row, error)
 
 
 def fail(q, row, error):
     q.update(row["id"], state="failed", error=error, finished=time.time())
     print(f"failed  {row['url']}: {error}", flush=True)
+    return True
 
 
 def cmd_run(q, args):
@@ -233,10 +422,9 @@ def cmd_run(q, args):
                     continue
                 del running[id_]
                 try:
-                    finish(q, row, code)
+                    failed += finish(q, row, code)
                 except OSError as e:
-                    fail(q, row, str(e))
-                failed += q.rows("id = ?", (id_,))[0]["state"] == "failed"
+                    failed += fail(q, row, str(e))
 
             free = args.jobs - len(running)
             queued = q.rows("state = 'queued'")[:free] if free else []
@@ -264,12 +452,13 @@ def cmd_run(q, args):
     finally:
         for _, proc in running.values():
             proc.terminate()
-        for id_, (_, proc) in running.items():
+        for id_, (row, proc) in running.items():
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+            shutil.rmtree(q.work_dir(row), ignore_errors=True)
             q.update(id_, state="queued")
 
 
@@ -378,7 +567,7 @@ def main():
                    help="where queue and logs are kept (env: C3DL_STATE_DIR; default: %(default)s)")
     sub = p.add_subparsers(required=True, metavar="command")
 
-    c = sub.add_parser("add", help="add URLs to the queue")
+    c = sub.add_parser("add", help="add URLs of files or folders to the queue")
     c.add_argument("urls", nargs="*", metavar="URL")
     c.add_argument("-f", "--file", help="read URLs from FILE, one per line ('-' for stdin)")
     c.add_argument("-d", "--dir", default=".", help="download directory (default: current)")
