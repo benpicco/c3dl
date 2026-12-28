@@ -257,6 +257,10 @@ def expand_folder(q, row, urls):
     pending = {r["dest"]: r for r in q.rows("state != 'done' AND id != ?", (row["id"],))}
     files = folders = skipped = 0
     q.db.execute("BEGIN IMMEDIATE")
+    if not q.rows("id = ?", (row["id"],)):  # cancelled by 'clear --all' just now
+        q.db.execute("COMMIT")
+        remove_files(q, row)
+        return
     for url in urls:
         is_folder = is_folder_url(url)
         dest = directory / url_filename(url)
@@ -353,6 +357,22 @@ def start(q, row, lock):
     return proc
 
 
+def stop_wget(proc):
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def remove_files(q, row):
+    """Delete the log and temporary files of an unfinished download."""
+    part_path(row).unlink(missing_ok=True)
+    q.log_path(row).unlink(missing_ok=True)
+    shutil.rmtree(q.work_dir(row), ignore_errors=True)
+
+
 def finish(q, row, code):
     """Record the result of a finished wget. Returns True if it failed."""
     part = part_path(row)
@@ -421,7 +441,14 @@ def cmd_run(q, args):
     idle = False
     try:
         while True:
+            known = {r["id"] for r in q.rows()} if running else set()
             for id_, (row, proc) in list(running.items()):
+                if id_ not in known:  # removed by 'clear --all'
+                    stop_wget(proc)
+                    del running[id_]
+                    remove_files(q, row)
+                    print(f"cancel  {row['url']}", flush=True)
+                    continue
                 code = proc.poll()
                 if code is None:
                     continue
@@ -458,13 +485,12 @@ def cmd_run(q, args):
         for _, proc in running.values():
             proc.terminate()
         for id_, (row, proc) in running.items():
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+            stop_wget(proc)
             shutil.rmtree(q.work_dir(row), ignore_errors=True)
-            q.update(id_, state="queued")
+            if q.rows("id = ?", (id_,)):
+                q.update(id_, state="queued")
+            else:  # removed by 'clear --all'
+                remove_files(q, row)
 
 
 def describe(q, row):
@@ -548,13 +574,22 @@ def cmd_retry(q, args):
 
 
 def cmd_clear(q, args):
-    """Forget finished downloads. Downloaded files are kept."""
-    rows = q.rows("state IN ('done', 'failed')" if args.failed else "state = 'done'")
+    """Forget downloads. Completely downloaded files are kept."""
+    if args.all:
+        where = "1"  # a runner stops its wgets when their entries are gone
+    elif args.failed:
+        where = "state IN ('done', 'failed')"
+    else:
+        where = "state = 'done'"
+    q.db.execute("BEGIN IMMEDIATE")
+    rows = q.rows(where)
+    q.db.execute(f"DELETE FROM downloads WHERE {where}")
+    q.db.execute("COMMIT")
     for row in rows:
-        q.db.execute("DELETE FROM downloads WHERE id = ?", (row["id"],))
-        q.log_path(row).unlink(missing_ok=True)
-        if row["state"] == "failed":
-            part_path(row).unlink(missing_ok=True)
+        if row["state"] == "done":
+            q.log_path(row).unlink(missing_ok=True)
+        else:
+            remove_files(q, row)
     print(f"cleared {len(rows)} entries")
     return 0
 
@@ -597,6 +632,8 @@ def main():
     c = sub.add_parser("clear", help="forget finished downloads (keeps the files)")
     c.add_argument("--failed", action="store_true",
                    help="also forget failed ones and delete their partial files")
+    c.add_argument("-a", "--all", action="store_true",
+                   help="cancel all downloads and empty the queue, deleting partial files")
     c.set_defaults(func=cmd_clear)
 
     args = p.parse_args()

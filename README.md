@@ -14,6 +14,7 @@ Needs Python 3 and `wget`; Linux/Unix only.
 ./c3dl status --json
 ./c3dl retry                            # requeue failed downloads
 ./c3dl clear                            # forget finished entries, keep files
+./c3dl clear --all                      # cancel all downloads and empty the queue
 ```
 
 `run` keeps going until stopped with Ctrl-C; URLs can be added at any time. Interrupted downloads stay queued and
