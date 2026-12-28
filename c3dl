@@ -338,6 +338,7 @@ def start(q, row, lock):
         ["wget", "--continue", "--tries=3", "--timeout=60",
          # FTP URLs are literal names: "[deu]" must not act as a wildcard.
          "--no-glob",
+         "--no-check-certificate",
          "--no-remove-listing",  # read by ftp_links()
          "--progress=dot:giga", f"--output-file={log}",
          f"--output-document={part}", "--", row["url"]],

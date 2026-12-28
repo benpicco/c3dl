@@ -26,5 +26,8 @@ there are skipped. This works for FTP and for HTTP servers that show a directory
 listing. An ordinary web page is saved as `index.html` in that folder instead.
 Links to other folders on an FTP server are not followed; they show up as failed.
 
+TLS certificate errors (self-signed, expired, wrong host name) are ignored, so
+HTTPS does not protect against someone tampering with the connection.
+
 The queue and wget logs live in `~/.local/state/c3dl` (change with
 `--state-dir` or `C3DL_STATE_DIR`).
