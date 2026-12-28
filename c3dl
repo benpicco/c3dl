@@ -208,7 +208,8 @@ def parse_listing(html, base, links=()):
     if not (re.search(r"index of|directory listing", parser.title, re.I)
             or {"..", "../", "./..", "./../"} & set(parser.links)
             or any(re.match(r"\?C=[NMSD][;&]O=[AD]$", link) for link in parser.links)
-            or re.search(r">\s*Parent Directory\s*</a>", html, re.I)):
+            or re.search(r">\s*Parent Directory\s*</a>", html, re.I)
+            or ("/.cpr/" in html and '<table id="files"' in html)):  # copyparty
         return None
     folder = urlsplit(base)
     for href in parser.links:
