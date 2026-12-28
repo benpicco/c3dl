@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Stand-in for curl's SFTP support, serving files from $FAKE_SFTP_ROOT.
+
+Exit codes and messages are those of curl 8.20 talking to a real server.
+If $FAKE_SFTP_CUTS holds a number above 0, that many transfers of files are
+cut after 100000 bytes. Unknown options are an error, as with the real one.
+"""
+import argparse
+import os
+import sys
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+p = argparse.ArgumentParser(allow_abbrev=False)
+for option in ("--continue-at", "--connect-timeout", "--speed-limit", "--speed-time",
+               "--stderr", "--output", "--url"):
+    p.add_argument(option, required=True)
+for option in ("--globoff", "--insecure", "--silent", "--show-error"):
+    p.add_argument(option, action="store_true", required=True)
+args = p.parse_args()
+
+
+def fail(code, message):
+    Path(args.stderr).write_text(f"curl: ({code}) {message}\n")
+    sys.exit(code)
+
+
+if any(c <= " " or c > "~" for c in args.url):
+    fail(3, "URL rejected: Malformed input to a URL function")
+url = urlsplit(args.url)
+if url.password != "secret":
+    fail(67, "Authentication failure")
+path = Path(os.environ["FAKE_SFTP_ROOT"] + unquote(url.path))
+output = Path(args.output)
+
+if url.path.endswith("/"):
+    if not path.is_dir():
+        fail(78, "Could not open directory for reading: No such file or directory")
+    lines = ["drwxr-xr-x    2 1001     994             3 Dec 23 23:58 .",
+             "drwxr-xr-x    2 1001     994             3 Dec 23  2025 .."]
+    for f in path.iterdir():
+        kind = "l" if f.is_symlink() else "d" if f.is_dir() else "-"
+        target = f" -> {os.readlink(f)}" if f.is_symlink() else ""
+        lines.append(f"{kind}rw-r--r--    1 1001     994      {f.lstat().st_size:8} "
+                     f"Dec 23 23:58 {f.name}{target}")
+    output.write_text("\n".join(lines) + "\n")
+    sys.exit()
+
+if path.is_dir():
+    fail(79, "Error in the SSH layer")
+if not path.exists():
+    fail(78, "Could not open remote file for reading: No such file or directory")
+data = path.read_bytes()
+offset = output.stat().st_size if output.exists() else 0
+if offset and offset >= len(data):
+    fail(33, "Bad range: start offset larger than end offset")
+if not data:
+    sys.exit()  # the real one may not create empty files either
+cuts = Path(os.environ["FAKE_SFTP_CUTS"])
+left = int(cuts.read_text()) if cuts.exists() else 0
+with output.open("ab") as f:
+    f.write(data[offset:offset + 100000] if left else data[offset:])
+if left:
+    cuts.write_text(str(left - 1))
+    fail(79, "Error in the SSH layer")

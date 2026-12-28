@@ -35,3 +35,5 @@ goes for SFTP host keys. Passwords in URLs are stored in the queue and shown by
 
 The queue and wget logs live in `~/.local/state/c3dl` (change with
 `--state-dir` or `C3DL_STATE_DIR`).
+
+Run the regression tests with `tests/run`, see [tests/README.md](tests/README.md).
