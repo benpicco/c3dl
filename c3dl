@@ -203,8 +203,12 @@ def parse_listing(html, base, links=()):
             urls[base + name + slash] = None
         return list(urls)
 
+    # Themed listings may lack the usual title, but keep Apache's "sort by"
+    # links ("?C=N;O=D") or the link to the parent folder.
     if not (re.search(r"index of|directory listing", parser.title, re.I)
-            or {"..", "../", "./..", "./../"} & set(parser.links)):
+            or {"..", "../", "./..", "./../"} & set(parser.links)
+            or any(re.match(r"\?C=[NMSD][;&]O=[AD]$", link) for link in parser.links)
+            or re.search(r">\s*Parent Directory\s*</a>", html, re.I)):
         return None
     folder = urlsplit(base)
     for href in parser.links:
