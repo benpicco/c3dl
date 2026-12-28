@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""c3dl - download files from a queue, several at a time, using wget."""
+"""c3dl - download files from a queue, several at a time, using wget (curl for SFTP)."""
 
 import argparse
 import fcntl
@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 POLL_INTERVAL = 0.3
+SFTP_TRIES = 3                 # same as wget's --tries
 MAX_DEPTH = 32                 # nested folders; guards against symlink loops
 MAX_LISTING = 64 * 1024 ** 2   # bytes
 
@@ -33,7 +34,7 @@ CREATE TABLE IF NOT EXISTS downloads (
     url        TEXT NOT NULL,
     dest       TEXT NOT NULL,                  -- absolute path of final file
     state      TEXT NOT NULL DEFAULT 'queued', -- queued, active, done, failed
-    size       INTEGER,                        -- final size, once done
+    size       INTEGER,                        -- final size once done, before that the expected one
     start_size INTEGER NOT NULL DEFAULT 0,     -- bytes on disk when (re)started
     started    REAL,
     finished   REAL,
@@ -59,6 +60,7 @@ class Queue:
                                   isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute(SCHEMA)
+        self.tries = {}  # id -> failed attempts so far, SFTP only
         columns = {r["name"] for r in self.db.execute("PRAGMA table_info(downloads)")}
         for col in ("folder", "depth"):  # queues made by older versions
             if col not in columns:
@@ -119,6 +121,10 @@ def read_log(path):
         return ""
 
 
+def is_sftp(url):
+    return urlsplit(url).scheme == "sftp"
+
+
 def is_folder_url(url):
     return urlsplit(url).path.endswith("/")
 
@@ -138,7 +144,7 @@ def url_filename(url):
 def valid_url(url):
     try:
         parts = urlsplit(url)
-        return parts.scheme in ("http", "https", "ftp", "ftps") and bool(parts.hostname)
+        return parts.scheme in ("http", "https", "ftp", "ftps", "sftp") and bool(parts.hostname)
     except ValueError:
         return False
 
@@ -177,8 +183,40 @@ def ftp_links(work_dir):
                       text, re.M)
 
 
+def encode_name(name):
+    """Encode a file name for use in an FTP or SFTP URL.
+
+    Only what is special gets encoded, so that 'status' stays readable.
+    """
+    try:
+        name.encode()
+        return re.sub(r"[%#?;\x00-\x1f\x7f]", lambda m: f"%{ord(m[0]):02X}", name)
+    except UnicodeEncodeError:  # not UTF-8
+        return quote(name, errors="surrogateescape")
+
+
+def parse_sftp_listing(text, base):
+    """Like parse_listing(), for the "ls -l" style output of curl."""
+    urls = {}
+    for line in text.splitlines():
+        # -rw-r--r-- 1 user group 1234 Dec 23 23:58 name
+        m = re.match(r"(.)\S+\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\d+\s+[\d:]+ (.+)", line)
+        if not m:
+            raise OSError(f"cannot read folder listing: {line!r}")
+        kind, size, name = m.groups()
+        if kind == "l":
+            name = name.split(" -> ")[0]
+        if name in (".", "..") or kind not in "-dl":
+            continue
+        url = base + encode_name(name) + ("/" if kind == "d" else "")
+        urls[url] = int(size) if kind == "-" else None
+    return urls
+
+
 def parse_listing(html, base, links=()):
     """Return the URLs directly inside folder `base`; subfolders end in '/'.
+
+    The result maps each URL to its size, or None if that is not known.
 
     `html` is the web server's listing or, for FTP, the one wget generates;
     `links` are names of additional files on the FTP server.
@@ -186,22 +224,15 @@ def parse_listing(html, base, links=()):
     """
     parser = LinkParser()
     parser.feed(html)
-    urls = {}  # used as an ordered set
+    urls = {}
 
     if urlsplit(base).scheme in ("ftp", "ftps"):
         for href in parser.links + [quote(n, errors="surrogateescape") for n in links]:
             slash = "/" if href.endswith("/") else ""
             name = unquote(href.rstrip("/").rsplit("/", 1)[-1], errors="surrogateescape")
-            # Encode only what is special, so that 'status' stays readable.
-            if name in ("", ".", ".."):
-                continue
-            try:
-                name.encode()
-                name = re.sub(r"[%#?;\x00-\x1f\x7f]", lambda m: f"%{ord(m[0]):02X}", name)
-            except UnicodeEncodeError:  # not UTF-8
-                name = quote(name, errors="surrogateescape")
-            urls[base + name + slash] = None
-        return list(urls)
+            if name not in ("", ".", ".."):
+                urls[base + encode_name(name) + slash] = None
+        return urls
 
     # Themed listings may lack the usual title, but keep Apache's "sort by"
     # links ("?C=N;O=D") or the link to the parent folder.
@@ -225,7 +256,7 @@ def parse_listing(html, base, links=()):
                 or unquote(name) in ("", ".", "..")):
             continue
         urls[url.partition("#")[0]] = None
-    return list(urls)
+    return urls
 
 
 def read_folder(row, log, work_dir):
@@ -241,7 +272,10 @@ def read_folder(row, log, work_dir):
     part = part_path(row)
     if not is_folder_url(url) or file_size(part) > MAX_LISTING:
         return None
-    return parse_listing(part.read_text("utf-8", "surrogateescape"), url,
+    text = part.read_text("utf-8", "surrogateescape")
+    if is_sftp(url):
+        return parse_sftp_listing(text, url)
+    return parse_listing(text, url,
                          ftp_links(work_dir))
 
 
@@ -262,7 +296,7 @@ def expand_folder(q, row, urls):
         q.db.execute("COMMIT")
         remove_files(q, row)
         return
-    for url in urls:
+    for url, size in urls.items():
         is_folder = is_folder_url(url)
         dest = directory / url_filename(url)
         old = pending.get(str(dest))
@@ -273,9 +307,9 @@ def expand_folder(q, row, urls):
         elif not is_folder and os.path.lexists(dest):
             skipped += 1
         else:
-            q.db.execute("INSERT INTO downloads (url, dest, folder, depth) "
-                         "VALUES (?, ?, ?, ?)",
-                         (url, str(dest), is_folder, row["depth"] + 1))
+            q.db.execute("INSERT INTO downloads (url, dest, folder, depth, size) "
+                         "VALUES (?, ?, ?, ?, ?)",
+                         (url, str(dest), is_folder, row["depth"] + 1, size))
             folders += is_folder
             files += not is_folder
     q.db.execute("DELETE FROM downloads WHERE id = ?", (row["id"],))
@@ -309,6 +343,9 @@ def cmd_add(q, args):
             print(f"invalid URL, skipped: {url}", file=sys.stderr)
             bad += 1
             continue
+        parts = urlsplit(url)
+        if parts.scheme in ("ftp", "ftps", "sftp") and not parts.path:
+            url += "/"
         pending = q.rows("url = ? AND state IN ('queued', 'active')", (url,))
         if any(Path(r["dest"]).parent == directory for r in pending):
             print(f"already queued, skipped: {url}", file=sys.stderr)
@@ -325,6 +362,28 @@ def cmd_add(q, args):
     return 1 if bad else 0
 
 
+def wget_command(url, part, log):
+    return ["wget", "--continue", "--tries=3", "--timeout=60",
+            # FTP URLs are literal names: "[deu]" must not act as a wildcard.
+            "--no-glob",
+            "--no-check-certificate",
+            "--no-remove-listing",  # read by ftp_links()
+            "--progress=dot:giga", f"--output-file={log}",
+            f"--output-document={part}", "--", url]
+
+
+def curl_command(url, part, log):
+    """wget doesn't support SFTP."""
+    parts = urlsplit(url)
+    path = quote(re.sub(r"%(?![0-9A-Fa-f]{2})", "%25", parts.path), safe="/%")
+    return ["curl", "--continue-at", "-",
+            "--connect-timeout", "60", "--speed-limit", "1", "--speed-time", "60",
+            "--globoff",   # as --no-glob above
+            "--insecure",  # accept any host key
+            "--silent", "--show-error", "--stderr", str(log),
+            "--output", str(part), "--url", parts._replace(path=path).geturl()]
+
+
 def start(q, row, lock):
     part = part_path(row)
     log = q.log_path(row)
@@ -339,14 +398,9 @@ def start(q, row, lock):
         cwd.mkdir(exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k != "LANGUAGE"}
     env["LC_ALL"] = "C.UTF-8"  # we parse wget's log
+    command = curl_command if is_sftp(row["url"]) else wget_command
     proc = subprocess.Popen(
-        ["wget", "--continue", "--tries=3", "--timeout=60",
-         # FTP URLs are literal names: "[deu]" must not act as a wildcard.
-         "--no-glob",
-         "--no-check-certificate",
-         "--no-remove-listing",  # read by ftp_links()
-         "--progress=dot:giga", f"--output-file={log}",
-         f"--output-document={part}", "--", row["url"]],
+        command(row["url"], part, log),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=env,
         # Keep Ctrl-C away from wget; the runner shuts it down itself.
         start_new_session=True, cwd=cwd,
@@ -378,6 +432,16 @@ def finish(q, row, code):
     """Record the result of a finished wget. Returns True if it failed."""
     part = part_path(row)
     log = read_log(q.log_path(row))
+    sftp = is_sftp(row["url"])
+    if sftp and code == 33 and part.exists():
+        # Nothing left to resume: the file is complete, unless it changed.
+        if file_size(part) != row["size"]:
+            part.unlink()
+            q.update(row["id"], state="queued")
+            return False
+        code = 0
+    if sftp and code == 0:
+        part.touch()  # curl may not create empty files
     urls = read_folder(row, log, q.work_dir(row)) if code == 0 else None
     shutil.rmtree(q.work_dir(row), ignore_errors=True)
     if code == 0:
@@ -397,17 +461,26 @@ def finish(q, row, code):
                  finished=time.time())
         print(f"done    {dest}", flush=True)
         return False
-    elif (not row["folder"] and row["depth"] == 0 and "No such file" in log
-          and urlsplit(row["url"]).scheme in ("ftp", "ftps")):
+    elif (not row["folder"] and row["depth"] == 0
+          and (code == 79 and not file_size(part) if sftp else
+               "No such file" in log
+               and urlsplit(row["url"]).scheme in ("ftp", "ftps"))):
         # Perhaps a folder given without the trailing slash.
         part.unlink(missing_ok=True)
         q.update(row["id"], state="queued", url=row["url"] + "/", folder=1,
                  dest=str(folder_dest(row)))
         return False
     else:
+        if sftp:
+            # curl's own --retry would discard the data received so far.
+            tries = q.tries.pop(row["id"], 0) + 1
+            if tries < SFTP_TRIES and code not in (67, 78):  # bad login, no such file
+                q.tries[row["id"]] = tries
+                q.update(row["id"], state="queued")
+                return False
         if part.exists() and file_size(part) == 0:
             part.unlink()
-        errors = re.findall(r"ERROR.*|No such .*|.*(?:failed: |unable to ).*", log)
+        errors = re.findall(r"^curl: \(.*", log, re.M) if sftp else re.findall(r"ERROR.*|No such .*|.*(?:failed: |unable to ).*", log)
         error = errors[-1].strip() if errors else WGET_ERRORS.get(code, f"exit code {code}")
         return fail(q, row, error)
 
@@ -499,7 +572,7 @@ def describe(q, row):
     d = {k: row[k] for k in ("id", "state", "url", "dest", "error")}
     d.update(bytes=row["size"], total=row["size"], speed=None, eta=None)
     if row["state"] != "done":
-        d["bytes"], d["total"] = file_size(part_path(row)), None
+        d["bytes"] = file_size(part_path(row))
     if row["state"] == "active":
         lengths = re.findall(r"^Length: (\d+)", read_log(q.log_path(row)), re.M)
         if lengths:
